@@ -39,6 +39,54 @@ write_measurement() {
   printf '%s:%s:%s\n' "$idx" "$kind" "$value" > "$path"
 }
 
+# Print the first k CPUs of $job_dir/core-range (comma-joined), or nothing when unpinned.
+cpus_for() {
+  local job_dir=$1
+  local k=$2
+  local range_file="$job_dir/core-range"
+
+  if [[ ! -f "$range_file" ]]; then
+    log "INFO" "No core-range file in $job_dir; running unpinned"
+    return 0
+  fi
+
+  local list
+  list=$(tr -d '[:space:]' < "$range_file")
+  if [[ -z "$list" ]]; then
+    return 0
+  fi
+
+  if [[ ! "$k" =~ ^[1-9][0-9]*$ ]]; then
+    log "ERROR" "Invalid CPU count k=$k for core-range '$list'"
+    exit 10
+  fi
+
+  local cpus
+  IFS=',' read -ra cpus <<< "$list"
+  if [[ $k -gt ${#cpus[@]} ]]; then
+    log "ERROR" "Requested $k CPUs but core-range '$list' has only ${#cpus[@]}"
+    exit 10
+  fi
+
+  local IFS=','
+  echo "${cpus[*]:0:$k}"
+}
+
+# Run a command, prefixed with taskset -c <cpus> when cpus is non-empty.
+pin_run() {
+  local cpus=$1
+  shift
+  if [[ -z "$cpus" ]]; then
+    "$@"
+    return
+  fi
+  if ! command -v taskset >/dev/null 2>&1; then
+    log "ERROR" "taskset not found on PATH (${PATH}); refusing to run unpinned on cpus=$cpus"
+    exit 11
+  fi
+  taskset -c "$cpus" "$@"
+}
+
 convert_peak_to_mb() {
   local raw=$1
   if [[ -z "$raw" ]]; then
@@ -83,19 +131,21 @@ run_serial_time() {
   local serial_core_count=${SERIAL_CORE_COUNT:-1}
   
   require_file "$job_dir/$algo_orig"
+  local cpus
+  cpus=$(cpus_for "$job_dir" 1)
   pushd "$job_dir" >/dev/null
 
   local start end exec_time
   IFS=',' read -ra iva_args <<< "$iva_value"
   start=$(date +%s.%N)
-  "./$algo_orig" "${iva_args[@]}" >/dev/null
+  pin_run "$cpus" "./$algo_orig" "${iva_args[@]}" >/dev/null
   end=$(date +%s.%N)
 
   exec_time=$(printf '%.8f' "$(echo "$end - $start" | bc -l)")
   popd >/dev/null
 
   write_measurement "$temp_dir/serial_time_$idx.tmp" "$idx" "time" "$exec_time"
-  log "INFO" "Serial time idx=$idx iva=$iva_value time=$exec_time"
+  log "INFO" "Serial time idx=$idx iva=$iva_value cpus=${cpus:-unpinned} time=$exec_time"
 }
 
 run_serial_memory() {
@@ -112,12 +162,14 @@ run_serial_memory() {
   fi
 
   require_file "$job_dir/$algo_orig"
+  local cpus
+  cpus=$(cpus_for "$job_dir" 1)
   pushd "$job_dir" >/dev/null
 
 
   local heap_prefix="$temp_dir/serial_heap_$idx"
   IFS=',' read -ra iva_args <<< "$iva_value"
-  heaptrack -o "$heap_prefix" "./$algo_orig" "${iva_args[@]}" >/dev/null
+  pin_run "$cpus" heaptrack -o "$heap_prefix" "./$algo_orig" "${iva_args[@]}" >/dev/null
   local peak
   peak=$(heaptrack --analyze "${heap_prefix}.zst" | grep "peak heap memory consumption" | awk '{print $5}')
   rm -f "${heap_prefix}.zst"
@@ -132,7 +184,7 @@ run_serial_memory() {
   local peak_mb
   peak_mb=$(convert_peak_to_mb "$peak")
   write_measurement "$temp_dir/serial_space_$idx.tmp" "$idx" "space" "$peak_mb"
-  log "INFO" "Serial memory idx=$idx iva=$iva_value peak=${peak_mb}MB (raw $peak)"
+  log "INFO" "Serial memory idx=$idx iva=$iva_value cpus=${cpus:-unpinned} peak=${peak_mb}MB (raw $peak)"
 }
 
 run_thmgr() {
@@ -153,11 +205,17 @@ run_thmgr() {
   done
   argv_json+=", \"$core_value\""
 
+  local cpus cpuset_json=""
+  cpus=$(cpus_for "$job_dir" "$core_value")
+  if [[ -n "$cpus" ]]; then
+    cpuset_json=", \"cpuset\": \"$cpus\""
+  fi
+
   payload=$(cat <<EOF
 {
   "repo": "$repo_name",
   "core": $core_value,
-  "argv": [$argv_json]
+  "argv": [$argv_json]$cpuset_json
 }
 EOF
 )
@@ -207,7 +265,7 @@ EOF
       duration=$(echo "$body" | jq -r '.data.attributes.duration // .duration // empty')
       if [[ -n "$duration" && "$duration" != "0" && "$duration" != "0.0" ]]; then
         write_measurement "$temp_dir/parallel_time_$idx.tmp" "$idx" "time" "$duration"
-        log "INFO" "THMGR job=$job_id idx=$idx core=$core_value duration=$duration"
+        log "INFO" "THMGR job=$job_id idx=$idx core=$core_value cpus=${cpus:-unpinned} duration=$duration"
         return
       fi
 
@@ -221,7 +279,7 @@ EOF
         if [[ -n "$start_epoch" && -n "$end_epoch" ]]; then
           duration=$(printf '%.8f' "$(echo "$end_epoch - $start_epoch" | bc -l)")
           write_measurement "$temp_dir/parallel_time_$idx.tmp" "$idx" "time" "$duration"
-          log "INFO" "THMGR job=$job_id idx=$idx computed_duration=$duration"
+          log "INFO" "THMGR job=$job_id idx=$idx cpus=${cpus:-unpinned} computed_duration=$duration"
           return
         fi
       fi
@@ -249,19 +307,21 @@ run_parallel_time() {
   local idx=$6
 
   require_file "$job_dir/$algo"
+  local cpus
+  cpus=$(cpus_for "$job_dir" "$core_value")
   pushd "$job_dir" >/dev/null
 
   local start end exec_time
   IFS=',' read -ra iva_args <<< "$iva_data"
   start=$(date +%s.%N)
-  "./$algo" "${iva_args[@]}" "$core_value" >/dev/null
+  pin_run "$cpus" "./$algo" "${iva_args[@]}" "$core_value" >/dev/null
   end=$(date +%s.%N)
   exec_time=$(printf '%.8f' "$(echo "$end - $start" | bc -l)")
 
   popd >/dev/null
 
   write_measurement "$temp_dir/parallel_time_slow_$idx.tmp" "$idx" "time_slow" "$exec_time"
-  log "INFO" "Parallel time idx=$idx core=$core_value time=$exec_time"
+  log "INFO" "Parallel time idx=$idx core=$core_value cpus=${cpus:-unpinned} time=$exec_time"
 }
 
 run_parallel_memory() {
@@ -278,11 +338,13 @@ run_parallel_memory() {
   fi
 
   require_file "$job_dir/$algo"
+  local cpus
+  cpus=$(cpus_for "$job_dir" "$core_value")
   pushd "$job_dir" >/dev/null
 
   local heap_prefix="$temp_dir/parallel_heap_$idx"
   IFS=',' read -ra iva_args <<< "$iva_data"
-  heaptrack -o "$heap_prefix" "./$algo" "${iva_args[@]}" "$core_value" >/dev/null
+  pin_run "$cpus" heaptrack -o "$heap_prefix" "./$algo" "${iva_args[@]}" "$core_value" >/dev/null
   local peak
   peak=$(heaptrack --analyze "${heap_prefix}.zst" | grep "peak heap memory consumption" | awk '{print $5}')
   rm -f "${heap_prefix}.zst"
@@ -297,7 +359,7 @@ run_parallel_memory() {
   local peak_mb
   peak_mb=$(convert_peak_to_mb "$peak")
   write_measurement "$temp_dir/parallel_space_$idx.tmp" "$idx" "space" "$peak_mb"
-  log "INFO" "Parallel memory idx=$idx core=$core_value peak=${peak_mb}MB (raw $peak)"
+  log "INFO" "Parallel memory idx=$idx core=$core_value cpus=${cpus:-unpinned} peak=${peak_mb}MB (raw $peak)"
 }
 
 run_curve_fit() {
