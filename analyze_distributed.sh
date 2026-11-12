@@ -159,7 +159,7 @@ echo "cleanup done"
 { IFS=, read -ra iva_arr_names; readarray -t iva_arr; } < $iva_data_file
 
 # Get physical core count lscpu
-core_count=$(lscpu -p=CORE,SOCKET 2>/dev/null| sort -u | grep -v '^[[:space:]]*$\|^[[:space:]]*#'| wc -l)
+core_count=${TALP_CORE_COUNT:-$(lscpu -p=CORE,SOCKET 2>/dev/null| sort -u | grep -v '^[[:space:]]*$\|^[[:space:]]*#'| wc -l)}
 echo "Core count: $core_count"
 
 echo "read array files"
